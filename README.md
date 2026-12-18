@@ -13,6 +13,16 @@ These patches improve Magento 2 by:
 - **Handling state restoration:** Adding `pageshow` event listeners to refresh dynamic content (like the minicart, customer data, and authentication tokens) when a page is restored from cache.
 - **Improving Performance:** Significantly boosting Core Web Vitals, specifically Largest Contentful Paint (LCP) and Interaction to Next Paint (INP) during history navigation.
 
+## Opting Out
+
+BFCache support is enabled by default. If a store cannot support it (for example a custom theme whose JavaScript expects a fresh page load on every visit), turn it off under **Stores > Configuration > Advanced > System > Full Page Cache > Enable Back/Forward Cache**, or run:
+
+```bash
+bin/magento config:set system/full_page_cache/bfcache 0
+```
+
+This restores `Cache-Control: no-store` for the built-in full page cache right away. When using Varnish, export and deploy the VCL again afterwards.
+
 ## How to Install
 
 These patches work with any Composer-based patch tool, including [cweagans/composer-patches](https://docs.cweagans.net/composer-patches/) and [vaimo/composer-patches](https://github.com/vaimo/composer-patches). Choose the option that fits your setup.

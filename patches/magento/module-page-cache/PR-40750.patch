@@ -1,6 +1,170 @@
+diff --git a/Console/Command/GenerateVclCommand.php b/Console/Command/GenerateVclCommand.php
+index 065e5df0d9c..17ae4e8ad32 100644
+--- a/Console/Command/GenerateVclCommand.php
++++ b/Console/Command/GenerateVclCommand.php
+@@ -140,6 +140,7 @@ class GenerateVclCommand extends Command
+             $vclParameters = array_merge($this->inputToVclParameters($input), [
+                 'sslOffloadedHeader' => $this->getSslOffloadedHeader(),
+                 'designExceptions' => $this->getDesignExceptions(),
++                'bfCacheEnabled' => $this->scopeConfig->isSetFlag(Config::XML_PAGECACHE_BFCACHE),
+             ]);
+             $vclGenerator = $this->vclGeneratorFactory->create($vclParameters);
+             $vcl = $vclGenerator->generateVcl($varnishVersion, $inputFile);
+diff --git a/Model/Config.php b/Model/Config.php
+index 2959a2738a1..4e25d458c63 100644
+--- a/Model/Config.php
++++ b/Model/Config.php
+@@ -36,6 +36,8 @@ class Config
+ 
+     public const XML_PAGECACHE_TYPE = 'system/full_page_cache/caching_application';
+ 
++    public const XML_PAGECACHE_BFCACHE = 'system/full_page_cache/bfcache';
++
+     public const XML_VARNISH_PAGECACHE_ACCESS_LIST = 'system/full_page_cache/varnish/access_list';
+ 
+     public const XML_VARNISH_PAGECACHE_BACKEND_PORT = 'system/full_page_cache/varnish/backend_port';
+@@ -179,7 +181,8 @@ class Config
+                 'accessList' => $accessList ? explode(',', $accessList) : [],
+                 'designExceptions' => $designExceptions ? $this->serializer->unserialize($designExceptions) : [],
+                 'sslOffloadedHeader' => $sslOffloadedHeader,
+-                'gracePeriod' => $this->_scopeConfig->getValue(self::XML_VARNISH_PAGECACHE_GRACE_PERIOD)
++                'gracePeriod' => $this->_scopeConfig->getValue(self::XML_VARNISH_PAGECACHE_GRACE_PERIOD),
++                'bfCacheEnabled' => $this->_scopeConfig->isSetFlag(self::XML_PAGECACHE_BFCACHE)
+             ]
+         );
+         return $vclGenerator->generateVcl($version);
+@@ -285,4 +288,17 @@ class Config
+     {
+         return $this->_cacheState->isEnabled(Type::TYPE_IDENTIFIER);
+     }
++
++    /**
++     * Whether cacheable pages may be stored in the browser back/forward cache
++     *
++     * @return bool
++     */
++    public function isBfCacheEnabled(): bool
++    {
++        return $this->_scopeConfig->isSetFlag(
++            self::XML_PAGECACHE_BFCACHE,
++            \Magento\Store\Model\ScopeInterface::SCOPE_STORE
++        );
++    }
+ }
+diff --git a/Model/Varnish/VclGenerator.php b/Model/Varnish/VclGenerator.php
+index 9988d7caa34..91b5bbf2443 100644
+--- a/Model/Varnish/VclGenerator.php
++++ b/Model/Varnish/VclGenerator.php
+@@ -51,6 +51,11 @@ class VclGenerator implements VclGeneratorInterface
+      */
+     private $designExceptions;
+ 
++    /**
++     * @var bool
++     */
++    private $bfCacheEnabled;
++
+     /**
+      * VclGenerator constructor.
+      *
+@@ -61,6 +66,7 @@ class VclGenerator implements VclGeneratorInterface
+      * @param int $gracePeriod
+      * @param string $sslOffloadedHeader
+      * @param array $designExceptions
++     * @param bool $bfCacheEnabled
+      */
+     public function __construct(
+         VclTemplateLocatorInterface $vclTemplateLocator,
+@@ -69,7 +75,8 @@ class VclGenerator implements VclGeneratorInterface
+         $accessList,
+         $gracePeriod,
+         $sslOffloadedHeader,
+-        $designExceptions = []
++        $designExceptions = [],
++        $bfCacheEnabled = true
+     ) {
+         $this->backendHost = $backendHost;
+         $this->backendPort = $backendPort;
+@@ -78,6 +85,7 @@ class VclGenerator implements VclGeneratorInterface
+         $this->vclTemplateLocator = $vclTemplateLocator;
+         $this->sslOffloadedHeader = $sslOffloadedHeader;
+         $this->designExceptions = $designExceptions;
++        $this->bfCacheEnabled = (bool)$bfCacheEnabled;
+     }
+ 
+     /**
+@@ -110,6 +118,7 @@ class VclGenerator implements VclGeneratorInterface
+             // Apache and Nginx drop all headers with underlines by default.
+             '/* {{ ssl_offloaded_header }} */' => str_replace('_', '-', $this->getSslOffloadedHeader() ?? ''),
+             '/* {{ grace_period }} */' => $this->getGracePeriod(),
++            '/* {{ bfcache_disabled }} */' => $this->bfCacheEnabled ? 'false' : 'true',
+         ];
+     }
+ 
+diff --git a/Plugin/RestoreNoStoreCacheHeader.php b/Plugin/RestoreNoStoreCacheHeader.php
+new file mode 100644
+index 00000000000..fd6c4d0958e
+--- /dev/null
++++ b/Plugin/RestoreNoStoreCacheHeader.php
+@@ -0,0 +1,55 @@
++<?php
++/**
++ * Copyright 2026 Adobe
++ * All Rights Reserved.
++ */
++declare(strict_types=1);
++
++namespace Magento\PageCache\Plugin;
++
++use Magento\Framework\App\Response\Http as HttpResponse;
++use Magento\PageCache\Model\Config;
++
++/**
++ * Restores Cache-Control: no-store on no-cache responses when back/forward cache support is disabled
++ */
++class RestoreNoStoreCacheHeader
++{
++    private const BFCACHE_DIRECTIVES = ['max-age=0', 'must-revalidate', 'no-cache'];
++
++    private const NO_STORE_CACHE_CONTROL = 'no-store, no-cache, must-revalidate, max-age=0';
++
++    /**
++     * @param Config $config
++     */
++    public function __construct(
++        private readonly Config $config
++    ) {
++    }
++
++    /**
++     * Add no-store to the Cache-Control header right before it is sent
++     *
++     * Applied at send time so pages already stored in the built-in full page cache follow the current setting.
++     *
++     * @param HttpResponse $subject
++     * @return void
++     */
++    public function beforeSendResponse(HttpResponse $subject): void
++    {
++        if ($subject->headersSent() || $this->config->isBfCacheEnabled()) {
++            return;
++        }
++
++        $header = $subject->getHeader('Cache-Control');
++        if (!$header) {
++            return;
++        }
++
++        $directives = array_map('trim', explode(',', strtolower((string)$header->getFieldValue())));
++        sort($directives);
++        if ($directives === self::BFCACHE_DIRECTIVES) {
++            $subject->setHeader('Cache-Control', self::NO_STORE_CACHE_CONTROL, true);
++        }
++    }
++}
 diff --git a/Test/Mftf/Test/BFCacheCompatibilityTest.xml b/Test/Mftf/Test/BFCacheCompatibilityTest.xml
 new file mode 100644
-index 0000000000000..51b22b35ae74b
+index 00000000000..51b22b35ae7
 --- /dev/null
 +++ b/Test/Mftf/Test/BFCacheCompatibilityTest.xml
 @@ -0,0 +1,159 @@
@@ -163,11 +327,215 @@ index 0000000000000..51b22b35ae74b
 +    </test>
 +
 +</tests>
+diff --git a/Test/Unit/Model/ConfigTest.php b/Test/Unit/Model/ConfigTest.php
+index 14692f335e9..805c1fac63b 100644
+--- a/Test/Unit/Model/ConfigTest.php
++++ b/Test/Unit/Model/ConfigTest.php
+@@ -125,6 +125,9 @@ class ConfigTest extends TestCase
+             ]
+         );
+ 
++        $this->coreConfigMock->method('isSetFlag')
++            ->willReturnMap([[Config::XML_PAGECACHE_BFCACHE, ScopeConfigInterface::SCOPE_TYPE_DEFAULT, null, true]]);
++
+         $this->moduleReader = $this->createMock(Reader::class);
+         $this->serializerMock = $this->createMock(Json::class);
+ 
+@@ -145,7 +148,8 @@ class ConfigTest extends TestCase
+             'accessList' =>  explode(',', '127.0.0.1, 192.168.0.1,127.0.0.2'),
+             'designExceptions' => [['regexp' => '(?i)pattern', 'value' => 'value_for_pattern']],
+             'sslOffloadedHeader' => 'X_Forwarded_Proto: https',
+-            'gracePeriod' => 120
++            'gracePeriod' => 120,
++            'bfCacheEnabled' => true
+         ];
+         $vclGeneratorFactory->expects($this->any())
+             ->method('create')
+diff --git a/Test/Unit/Model/_files/result.vcl b/Test/Unit/Model/_files/result.vcl
+index c6a7be983bf..065c02d0e09 100644
+--- a/Test/Unit/Model/_files/result.vcl
++++ b/Test/Unit/Model/_files/result.vcl
+@@ -17,3 +17,6 @@
+ 
+     grace:
+     120
++
++    bfcache disabled:
++    false
+diff --git a/Test/Unit/Model/_files/test.vcl b/Test/Unit/Model/_files/test.vcl
+index 6839a397bc6..f46e96c0068 100644
+--- a/Test/Unit/Model/_files/test.vcl
++++ b/Test/Unit/Model/_files/test.vcl
+@@ -13,3 +13,6 @@
+ 
+     grace:
+     /* {{ grace_period }} */
++
++    bfcache disabled:
++    /* {{ bfcache_disabled }} */
+diff --git a/Test/Unit/Plugin/RestoreNoStoreCacheHeaderTest.php b/Test/Unit/Plugin/RestoreNoStoreCacheHeaderTest.php
+new file mode 100644
+index 00000000000..30ed668b61c
+--- /dev/null
++++ b/Test/Unit/Plugin/RestoreNoStoreCacheHeaderTest.php
+@@ -0,0 +1,110 @@
++<?php
++/**
++ * Copyright 2026 Adobe
++ * All Rights Reserved.
++ */
++declare(strict_types=1);
++
++namespace Magento\PageCache\Test\Unit\Plugin;
++
++use Laminas\Http\Header\HeaderInterface;
++use Magento\Framework\App\Response\Http as HttpResponse;
++use Magento\PageCache\Model\Config;
++use Magento\PageCache\Plugin\RestoreNoStoreCacheHeader;
++use PHPUnit\Framework\Attributes\DataProvider;
++use PHPUnit\Framework\MockObject\MockObject;
++use PHPUnit\Framework\TestCase;
++
++class RestoreNoStoreCacheHeaderTest extends TestCase
++{
++    private const NO_STORE = 'no-store, no-cache, must-revalidate, max-age=0';
++
++    /**
++     * @var Config|MockObject
++     */
++    private $config;
++
++    /**
++     * @var HttpResponse|MockObject
++     */
++    private $response;
++
++    /**
++     * @var RestoreNoStoreCacheHeader
++     */
++    private $plugin;
++
++    /**
++     * @inheritdoc
++     */
++    protected function setUp(): void
++    {
++        $this->config = $this->createMock(Config::class);
++        $this->response = $this->createMock(HttpResponse::class);
++        $this->plugin = new RestoreNoStoreCacheHeader($this->config);
++    }
++
++    /**
++     * @return void
++     */
++    public function testKeepsHeaderWhenBfCacheEnabled(): void
++    {
++        $this->config->method('isBfCacheEnabled')->willReturn(true);
++        $this->response->expects($this->never())->method('getHeader');
++        $this->response->expects($this->never())->method('setHeader');
++
++        $this->plugin->beforeSendResponse($this->response);
++    }
++
++    /**
++     * @return void
++     */
++    public function testKeepsHeaderWhenHeadersSent(): void
++    {
++        $this->config->method('isBfCacheEnabled')->willReturn(false);
++        $this->response->method('headersSent')->willReturn(true);
++        $this->response->expects($this->never())->method('setHeader');
++
++        $this->plugin->beforeSendResponse($this->response);
++    }
++
++    /**
++     * @param string|null $cacheControl
++     * @param bool $expectNoStore
++     * @return void
++     */
++    #[DataProvider('cacheControlDataProvider')]
++    public function testRestoresNoStoreWhenBfCacheDisabled(?string $cacheControl, bool $expectNoStore): void
++    {
++        $this->config->method('isBfCacheEnabled')->willReturn(false);
++        $this->response->method('headersSent')->willReturn(false);
++
++        $header = null;
++        if ($cacheControl !== null) {
++            $header = $this->createMock(HeaderInterface::class);
++            $header->method('getFieldValue')->willReturn($cacheControl);
++        }
++        $this->response->method('getHeader')->with('Cache-Control')->willReturn($header ?? false);
++
++        $this->response->expects($expectNoStore ? $this->once() : $this->never())
++            ->method('setHeader')
++            ->with('Cache-Control', self::NO_STORE, true);
++
++        $this->plugin->beforeSendResponse($this->response);
++    }
++
++    /**
++     * @return array
++     */
++    public static function cacheControlDataProvider(): array
++    {
++        return [
++            'normalized bfcache header' => ['max-age=0, must-revalidate, no-cache', true],
++            'unordered bfcache header' => ['no-cache, must-revalidate, max-age=0', true],
++            'already no-store' => ['max-age=0, must-revalidate, no-cache, no-store', false],
++            'public cacheable header' => ['public, max-age=86400, s-maxage=86400', false],
++            'custom no-cache header' => ['no-cache', false],
++            'no header' => [null, false],
++        ];
++    }
++}
+diff --git a/etc/adminhtml/system.xml b/etc/adminhtml/system.xml
+index 4312e552610..b5ec2a1aaf4 100644
+--- a/etc/adminhtml/system.xml
++++ b/etc/adminhtml/system.xml
+@@ -71,6 +71,11 @@
+                     <comment>Public content cache lifetime in seconds. If field is empty default value 86400 will be saved. </comment>
+                     <backend_model>Magento\PageCache\Model\System\Config\Backend\Ttl</backend_model>
+                 </field>
++                <field id="bfcache" translate="label comment" type="select" sortOrder="7" showInDefault="1" showInWebsite="1" showInStore="1" canRestore="1">
++                    <label>Enable Back/Forward Cache</label>
++                    <source_model>Magento\Config\Model\Config\Source\Yesno</source_model>
++                    <comment>Omits Cache-Control: no-store on cacheable pages, so browsers can restore them instantly from the back/forward cache. Set to No to always send no-store. Varnish only uses the default scope value, so export and deploy the VCL again after changing it.</comment>
++                </field>
+                 <field id="handles_size" type="text" translate="label comment" sortOrder="5" showInDefault="1" canRestore="1">
+                     <label>Handles params size</label>
+                     <comment>Handles params size. For better performance use handles parameter size between 50 and 100. </comment>
+diff --git a/etc/config.xml b/etc/config.xml
+index 7e00d5fff17..c9d0925e819 100644
+--- a/etc/config.xml
++++ b/etc/config.xml
+@@ -23,6 +23,7 @@
+                 <ttl>86400</ttl>
+                 <handles_size>100</handles_size>
+                 <caching_application>1</caching_application>
++                <bfcache>1</bfcache>
+                 <default>
+                     <access_list>localhost</access_list>
+                     <backend_host>localhost</backend_host>
+diff --git a/etc/di.xml b/etc/di.xml
+index 4dcfc432083..f39aadc9ca8 100644
+--- a/etc/di.xml
++++ b/etc/di.xml
+@@ -12,6 +12,9 @@
+     <type name="Magento\PageCache\Model\App\Request\Http\IdentifierForSave">
+         <plugin name="core-app-area-design-exception-plugin-for-save" type="Magento\PageCache\Model\App\CacheIdentifierForSavePlugin" sortOrder="10"/>
+     </type>
++    <type name="Magento\Framework\App\Response\Http">
++        <plugin name="restore-no-store-cache-header" type="Magento\PageCache\Plugin\RestoreNoStoreCacheHeader"/>
++    </type>
+     <type name="Magento\Framework\App\PageCache\Cache">
+         <plugin name="fpc-type-plugin" type="Magento\PageCache\Model\App\PageCachePlugin"/>
+     </type>
 diff --git a/etc/varnish4.vcl b/etc/varnish4.vcl
-index 08f95e98005cb..d92352dee4ad5 100644
+index cae8b237840..b9c33361a1e 100644
 --- a/etc/varnish4.vcl
 +++ b/etc/varnish4.vcl
-@@ -187,9 +187,7 @@ sub vcl_backend_response {
+@@ -189,9 +189,7 @@ sub vcl_backend_response {
  
      # If page is not cacheable then bypass varnish for 2 minutes as Hit-For-Pass
      if (beresp.ttl <= 0s ||
@@ -178,24 +546,24 @@ index 08f95e98005cb..d92352dee4ad5 100644
          beresp.http.Vary == "*") {
          # Mark as Hit-For-Pass for the next 2 minutes
          set beresp.ttl = 120s;
-@@ -217,7 +215,11 @@ sub vcl_deliver {
+@@ -219,7 +217,11 @@ sub vcl_deliver {
      if (resp.http.Cache-Control !~ "private" && req.url !~ "^/(pub/)?(media|static)/") {
          set resp.http.Pragma = "no-cache";
          set resp.http.Expires = "-1";
 -        set resp.http.Cache-Control = "no-store, no-cache, must-revalidate, max-age=0";
-+        if (obj.uncacheable) {
++        if (obj.uncacheable || /* {{ bfcache_disabled }} */) {
 +            set resp.http.Cache-Control = "no-store, no-cache, must-revalidate, max-age=0";
 +        } else {
 +            set resp.http.Cache-Control = "no-cache, must-revalidate, max-age=0";
 +        }
      }
-
+ 
      if (!resp.http.X-Magento-Debug) {
 diff --git a/etc/varnish5.vcl b/etc/varnish5.vcl
-index a468d6e300333..1d739e3b36db7 100644
+index ac71883d0a4..66f4833a952 100644
 --- a/etc/varnish5.vcl
 +++ b/etc/varnish5.vcl
-@@ -184,9 +184,7 @@ sub vcl_backend_response {
+@@ -186,9 +186,7 @@ sub vcl_backend_response {
  
      # If page is not cacheable then bypass varnish for 2 minutes as Hit-For-Pass
      if (beresp.ttl <= 0s ||
@@ -206,24 +574,24 @@ index a468d6e300333..1d739e3b36db7 100644
          beresp.http.Vary == "*") {
          # Mark as Hit-For-Pass for the next 2 minutes
          set beresp.ttl = 120s;
-@@ -214,7 +212,11 @@ sub vcl_deliver {
+@@ -216,7 +214,11 @@ sub vcl_deliver {
      if (resp.http.Cache-Control !~ "private" && req.url !~ "^/(pub/)?(media|static)/") {
          set resp.http.Pragma = "no-cache";
          set resp.http.Expires = "-1";
 -        set resp.http.Cache-Control = "no-store, no-cache, must-revalidate, max-age=0";
-+        if (obj.uncacheable) {
++        if (obj.uncacheable || /* {{ bfcache_disabled }} */) {
 +            set resp.http.Cache-Control = "no-store, no-cache, must-revalidate, max-age=0";
 +        } else {
 +            set resp.http.Cache-Control = "no-cache, must-revalidate, max-age=0";
 +        }
      }
-
+ 
      if (!resp.http.X-Magento-Debug) {
 diff --git a/etc/varnish6.vcl b/etc/varnish6.vcl
-index 412983a5448df..940cc88f7d6e5 100644
+index 6a162ef6d63..bba672ca79e 100644
 --- a/etc/varnish6.vcl
 +++ b/etc/varnish6.vcl
-@@ -188,9 +188,7 @@ sub vcl_backend_response {
+@@ -190,9 +190,7 @@ sub vcl_backend_response {
  
      # If page is not cacheable then bypass varnish for 2 minutes as Hit-For-Pass
      if (beresp.ttl <= 0s ||
@@ -234,25 +602,25 @@ index 412983a5448df..940cc88f7d6e5 100644
          beresp.http.Vary == "*") {
          # Mark as Hit-For-Pass for the next 2 minutes
          set beresp.ttl = 120s;
-@@ -220,7 +218,11 @@ sub vcl_deliver {
+@@ -222,7 +220,11 @@ sub vcl_deliver {
      if (resp.http.Cache-Control !~ "private" && req.url !~ "^/(pub/)?(media|static)/") {
          set resp.http.Pragma = "no-cache";
          set resp.http.Expires = "-1";
 -        set resp.http.Cache-Control = "no-store, no-cache, must-revalidate, max-age=0";
-+        if (obj.uncacheable) {
++        if (obj.uncacheable || /* {{ bfcache_disabled }} */) {
 +            set resp.http.Cache-Control = "no-store, no-cache, must-revalidate, max-age=0";
 +        } else {
 +            set resp.http.Cache-Control = "no-cache, must-revalidate, max-age=0";
 +        }
      }
-
+ 
      if (!resp.http.X-Magento-Debug) {
 diff --git a/etc/varnish7.vcl b/etc/varnish7.vcl
-index 5a7e37f0472a1..2e8f4d6c3a901 100644
+index f745d8b5cf5..7aad40557f3 100644
 --- a/etc/varnish7.vcl
 +++ b/etc/varnish7.vcl
-@@ -188,9 +188,7 @@ sub vcl_backend_response {
-
+@@ -190,9 +190,7 @@ sub vcl_backend_response {
+ 
      # If page is not cacheable then bypass varnish for 2 minutes as Hit-For-Pass
      if (beresp.ttl <= 0s ||
 -        beresp.http.Surrogate-control ~ "no-store" ||
@@ -262,16 +630,26 @@ index 5a7e37f0472a1..2e8f4d6c3a901 100644
          beresp.http.Vary == "*") {
          # Mark as Hit-For-Pass for the next 2 minutes
          set beresp.ttl = 120s;
-@@ -220,7 +218,11 @@ sub vcl_deliver {
+@@ -222,7 +220,11 @@ sub vcl_deliver {
      if (resp.http.Cache-Control !~ "private" && req.url !~ "^/(pub/)?(media|static)/") {
          set resp.http.Pragma = "no-cache";
          set resp.http.Expires = "-1";
 -        set resp.http.Cache-Control = "no-store, no-cache, must-revalidate, max-age=0";
-+        if (obj.uncacheable) {
++        if (obj.uncacheable || /* {{ bfcache_disabled }} */) {
 +            set resp.http.Cache-Control = "no-store, no-cache, must-revalidate, max-age=0";
 +        } else {
 +            set resp.http.Cache-Control = "no-cache, must-revalidate, max-age=0";
 +        }
      }
-
+ 
      if (!resp.http.X-Magento-Debug) {
+diff --git a/i18n/en_US.csv b/i18n/en_US.csv
+index 60ef21e0164..e4663725fcf 100644
+--- a/i18n/en_US.csv
++++ b/i18n/en_US.csv
+@@ -20,3 +20,5 @@
+ "Public content cache lifetime in seconds. If field is empty default value 86400 will be saved. ","Public content cache lifetime in seconds. If field is empty default value 86400 will be saved. "
+ "Page Cache","Page Cache"
+ "Full page caching","Full page caching"
++"Enable Back/Forward Cache","Enable Back/Forward Cache"
++"Omits Cache-Control: no-store on cacheable pages, so browsers can restore them instantly from the back/forward cache. Set to No to always send no-store. Varnish only uses the default scope value, so export and deploy the VCL again after changing it.","Omits Cache-Control: no-store on cacheable pages, so browsers can restore them instantly from the back/forward cache. Set to No to always send no-store. Varnish only uses the default scope value, so export and deploy the VCL again after changing it."
